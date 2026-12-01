@@ -12,8 +12,7 @@ import org.robolectric.RobolectricTestRunner
 
 /**
  * ChattyMessage.toJson/fromJson round-trips a full conversation into
- * SharedPreferences (see ChattyViewModel.persistMessages) — a bug here would
- * silently corrupt or drop a user's chat history across app restarts.
+ * consolidated local storage — plus sender-role mapping for /api/widget/poll.
  */
 @RunWith(RobolectricTestRunner::class)
 class ChattyMessageTest {
@@ -58,10 +57,12 @@ class ChattyMessageTest {
     }
 
     @Test
-    fun `fromJson treats an empty stored fileUrl as absent`() {
-        val json = JSONObject().put("text", "hi").put("fileUrl", "")
-        val msg = ChattyMessage.fromJson(json)
-        assertNull(msg.fileUrl)
+    fun `fromJson treats an empty or JSON null stored fileUrl as absent`() {
+        val emptyUrl = ChattyMessage.fromJson(JSONObject().put("text", "hi").put("fileUrl", ""))
+        assertNull(emptyUrl.fileUrl)
+
+        val nullUrl = ChattyMessage.fromJson(JSONObject("""{"text":"hi","fileUrl":null}"""))
+        assertNull(nullUrl.fileUrl)
     }
 
     @Test(expected = IllegalArgumentException::class)
@@ -76,5 +77,16 @@ class ChattyMessageTest {
             val restored = ChattyMessage.fromJson(msg.toJson())
             assertEquals(role, restored.role)
         }
+    }
+
+    @Test
+    fun `poll sender mapping recognizes both human and agent as ChattyRole AGENT`() {
+        assertEquals(ChattyRole.AGENT, chattyMapPollSenderToRole("human"))
+        assertEquals(ChattyRole.AGENT, chattyMapPollSenderToRole("HUMAN"))
+        assertEquals(ChattyRole.AGENT, chattyMapPollSenderToRole("agent"))
+        assertEquals(ChattyRole.AGENT, chattyMapPollSenderToRole("Agent"))
+        assertEquals(ChattyRole.ASSISTANT, chattyMapPollSenderToRole("ai"))
+        assertEquals(ChattyRole.ASSISTANT, chattyMapPollSenderToRole("bot"))
+        assertEquals(ChattyRole.ASSISTANT, chattyMapPollSenderToRole(null))
     }
 }

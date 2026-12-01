@@ -7,6 +7,8 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -18,9 +20,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -28,9 +30,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +49,106 @@ import org.json.JSONObject
 /** Defaults to the production widget site's own host (not the `api.` API host). */
 const val CHATTY_DEFAULT_EMBED_BASE_URL = "https://chatty.personaliai.com"
 
+private const val JS_BRIDGE_NAME = "ChattyAndroidBridge"
+
+/**
+ * Navigation decision for WebView link interceptions.
+ *
+ * Fails closed (`BLOCK`) on any unrecognized or dangerous scheme (`file:`, `javascript:`,
+ * `content:`, `data:`, `intent:`, null, etc.).
+ */
+internal enum class ChattyWebViewNavAction {
+    ALLOW_IN_WEBVIEW,
+    OPEN_EXTERNALLY,
+    BLOCK,
+}
+
+/**
+ * Extracts a canonical `scheme://host[:port]` origin (no trailing slash, default ports omitted)
+ * suitable for `WebViewCompat.addDocumentStartJavaScript` and permission origin comparisons.
+ */
+internal fun chattyExtractOrigin(url: String?): String? {
+    if (url.isNullOrBlank()) return null
+    val uri = try {
+        Uri.parse(url.trim())
+    } catch (_: Exception) {
+        return null
+    }
+    val scheme = uri.scheme?.lowercase() ?: return null
+    if (scheme != "https" && scheme != "http") return null
+    val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+    val port = uri.port
+    val defaultPort = if (scheme == "https") 443 else 80
+    return if (port == -1 || port == defaultPort) {
+        "$scheme://$host"
+    } else {
+        "$scheme://$host:$port"
+    }
+}
+
+/** Returns true iff [requestOrigin] and [expectedOrigin] resolve to the exact same web origin. */
+internal fun chattyOriginsMatch(requestOrigin: String?, expectedOrigin: String?): Boolean {
+    val expected = chattyExtractOrigin(expectedOrigin) ?: return false
+    val actual = chattyExtractOrigin(requestOrigin) ?: return false
+    return actual == expected
+}
+
+/**
+ * Classifies a WebView navigation request:
+ * - Only HTTPS (or local-dev HTTP on `localhost` / `127.0.0.1`) targeting [embedHost] stays in WebView.
+ * - External `http`, `https`, `mailto`, and `tel` URLs open via an external system Intent.
+ * - ALL other schemes (`file:`, `javascript:`, `content:`, `data:`, `intent:`, `null`, etc.) are BLOCKED.
+ */
+internal fun chattyClassifyWebViewUrl(uri: Uri?, embedHost: String?): ChattyWebViewNavAction {
+    uri ?: return ChattyWebViewNavAction.BLOCK
+    val scheme = uri.scheme?.lowercase() ?: return ChattyWebViewNavAction.BLOCK
+    val host = uri.host?.lowercase()
+    val normalizedEmbedHost = embedHost?.lowercase()?.takeIf { it.isNotBlank() }
+
+    val isAllowedEmbedScheme = scheme == "https" ||
+        (scheme == "http" && (host == "localhost" || host == "127.0.0.1"))
+    if (isAllowedEmbedScheme && normalizedEmbedHost != null && host == normalizedEmbedHost) {
+        return ChattyWebViewNavAction.ALLOW_IN_WEBVIEW
+    }
+
+    return when (scheme) {
+        "http", "https", "mailto", "tel" -> ChattyWebViewNavAction.OPEN_EXTERNALLY
+        else -> ChattyWebViewNavAction.BLOCK
+    }
+}
+
+/**
+ * Named `@JavascriptInterface` bridge class so R8/ProGuard consumer keep rules retain the
+ * bridge class and `@JavascriptInterface` method cleanly in minified release builds.
+ */
+internal class ChattyAndroidJsBridge(
+    private val mainHandler: Handler,
+    private val onReady: () -> Unit,
+    private val onMessage: () -> Unit,
+    private val onClose: () -> Unit,
+    private val onRequestNotificationPermission: (botName: String?) -> Unit,
+) {
+    // @JavascriptInterface methods execute on a WebView background thread — dispatch all
+    // Compose state mutations and host callbacks onto the Android main looper.
+    @JavascriptInterface
+    fun postMessage(json: String) {
+        val msg = try {
+            JSONObject(json)
+        } catch (_: Exception) {
+            return
+        }
+        mainHandler.post {
+            when (msg.optNullableString("type")) {
+                "chatty:ready" -> onReady()
+                "chatty:message" -> onMessage()
+                "chatty:close" -> onClose()
+                "chatty-request-notification" ->
+                    onRequestNotificationPermission(msg.optNullableString("botName"))
+            }
+        }
+    }
+}
+
 /**
  * The exact bridge protocol EmbedClient.tsx speaks to `window.parent` (read
  * from that file, not guessed). Outbound (page -> us): chatty:ready,
@@ -52,57 +156,41 @@ const val CHATTY_DEFAULT_EMBED_BASE_URL = "https://chatty.personaliai.com"
  * chatty-trigger-notification. Inbound (us -> page): chatty-notification-status,
  * chatty-fullscreen.
  */
-private const val BRIDGE_SHIM_JS = """
+internal const val BRIDGE_SHIM_JS = """
 (function() {
   if (window.__chattyBridgeInstalled) { return; }
   window.__chattyBridgeInstalled = true;
-  // MessageEvent's constructor only accepts a Window or MessagePort for
-  // `source` (not a generic EventTarget, and definitely not a plain object
-  // literal) — a MessagePort from a throwaway MessageChannel is the only
-  // one of those we can actually construct standalone. Its native
-  // postMessage is shadowed with our own override (own-property lookup
-  // beats the prototype's), so the port itself is never really used to
-  // send anything, only to satisfy the type check and as a stable
-  // identity for the page's own `e.source !== window.parent` filter.
   var fakeParent = new MessageChannel().port1;
   fakeParent.postMessage = function(data) {
-      try { window.ChattyAndroidBridge.postMessage(JSON.stringify(data)); } catch (e) { console.error('[ChattyBridge] postMessage failed', e); }
+      try { window.ChattyAndroidBridge.postMessage(JSON.stringify(data)); } catch (e) {}
   };
   try {
     Object.defineProperty(window, 'parent', { get: function() { return fakeParent; }, configurable: true });
-  } catch (e) { console.error('[ChattyBridge] window.parent override failed', e); }
+  } catch (e) {}
   window.__chattyDeliver = function(json) {
     try {
       var data = JSON.parse(json);
-      window.dispatchEvent(new MessageEvent('message', { data: data, source: fakeParent }));
-    } catch (e) { console.error('[ChattyBridge] deliver failed', e); }
+      window.dispatchEvent(new MessageEvent('message', { data: data, origin: window.location.origin, source: fakeParent }));
+    } catch (e) {}
   };
 })();
 """
 
 /**
  * Loads the bot's own web widget page (the exact code chatty.personaliai.com
- * serves at /embed/{botId}) in a WebView — guaranteed pixel-for-pixel and
- * feature-for-feature parity with the web widget, since it IS the web widget,
- * not a native reimplementation of it. See ChattyChatScreen for the
- * native-components alternative (more native feel, manually kept in parity).
+ * serves at `/embed/{botId}`) in a hardened WebView — pixel-for-pixel and
+ * feature-for-feature parity with the web widget. See [ChattyChatScreen] for the
+ * pure Jetpack Compose alternative.
  *
  * @param onRequestNotificationPermission Called when the visitor taps the in-chat
- *   "enable notifications" control. This SDK never requests POST_NOTIFICATIONS
- *   itself — see ChattyChatScreen's own notification-bell doc comment for the
- *   same "reflect, never request" contract. Request the permission yourself
- *   here; the granted state is then reflected back into the page automatically.
+ *   "enable notifications" control. This SDK never requests `POST_NOTIFICATIONS`
+ *   itself — declare it in your host manifest and request it here.
  * @param onMicPermissionNeeded Called when the visitor taps the composer's mic
- *   button and RECORD_AUDIO isn't granted yet — that specific tap still fails
- *   (there's no way to pause the in-flight getUserMedia() call for an async
- *   permission dialog), but requesting it here means the *next* tap works.
- *   Request contextually — right when the visitor actually reaches for the
- *   mic — instead of upfront at app launch, which is what this callback is
- *   for; see [onRequestNotificationPermission] for the same never-request
- *   contract.
+ *   button and `RECORD_AUDIO` isn't granted yet — declare `RECORD_AUDIO` (and
+ *   `MODIFY_AUDIO_SETTINGS`) in your host manifest and request it here.
  * @param onLocationPermissionNeeded Same pattern as [onMicPermissionNeeded],
  *   for the composer's "share location" attach-menu option and
- *   ACCESS_COARSE_LOCATION.
+ *   `ACCESS_COARSE_LOCATION`.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -118,20 +206,32 @@ fun ChattyEmbedScreen(
     onMicPermissionNeeded: (() -> Unit)? = null,
     onLocationPermissionNeeded: (() -> Unit)? = null,
     /** Set false to hide the WebView (e.g. ChattyLauncher keeps this composed
-     * but invisible while closed, to avoid reloading on every reopen) — sets
-     * the underlying View's visibility explicitly rather than relying only on
-     * layout size, since a hardware-accelerated WebView surface doesn't
-     * always respond to a collapsed Compose layout size on its own. */
+     * but invisible while closed, to avoid reloading on every reopen). */
     visible: Boolean = true,
+    /** Optional override for the widget API host when distinct from [baseUrl]. */
+    apiBaseUrl: String = if (baseUrl.trimEnd('/') == CHATTY_DEFAULT_EMBED_BASE_URL) {
+        CHATTY_DEFAULT_BASE_URL
+    } else {
+        baseUrl
+    },
 ) {
     val context = LocalContext.current
     val embedUrl = remember(baseUrl, botId, voiceOnly) {
         val base = baseUrl.trimEnd('/')
+        val encodedBotId = Uri.encode(botId)
         val params = mutableListOf("platform=android", "safeArea=true", "topInset=0")
         if (voiceOnly) params.add("voice=only")
-        "$base/embed/$botId?" + params.joinToString("&")
+        "$base/embed/$encodedBotId?" + params.joinToString("&")
     }
     val embedHost = remember(embedUrl) { Uri.parse(embedUrl).host }
+    val embedOrigin = remember(embedUrl) { chattyExtractOrigin(embedUrl) }
+
+    val latestOnReady by rememberUpdatedState(onReady)
+    val latestOnMessage by rememberUpdatedState(onMessage)
+    val latestOnClose by rememberUpdatedState(onClose)
+    val latestOnRequestNotif by rememberUpdatedState(onRequestNotificationPermission)
+    val latestOnMicNeeded by rememberUpdatedState(onMicPermissionNeeded)
+    val latestOnLocationNeeded by rememberUpdatedState(onLocationPermissionNeeded)
 
     var pageReady by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf(false) }
@@ -141,12 +241,6 @@ fun ChattyEmbedScreen(
     var theme by remember { mutableStateOf<ChattyTheme?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
-    // The composer's mic button uses real navigator.mediaDevices.getUserMedia()
-    // (EmbedClient.tsx), and its attach button uses a real <input type="file">
-    // — WebView blocks both by default without these two handlers. Mic
-    // access is reflect-only, matching the SDK's "never request permissions
-    // itself" contract; the file chooser has no such contract (it's not a
-    // dangerous runtime permission) so it's just wired up outright.
     var filePathCallback by remember { mutableStateOf<android.webkit.ValueCallback<Array<Uri>>?>(null) }
     val fileChooserLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -167,9 +261,9 @@ fun ChattyEmbedScreen(
         callback.onReceiveValue(uris)
     }
 
-    LaunchedEffect(botId) {
+    LaunchedEffect(botId, apiBaseUrl) {
         try {
-            theme = ChattyClient(botId).getTheme()
+            theme = ChattyClient(botId, apiBaseUrl).getTheme()
         } catch (_: Exception) {
             // Loading/offline screens fall back to the "minimal" design — the
             // embedded page itself owns all real theming regardless.
@@ -198,8 +292,7 @@ fun ChattyEmbedScreen(
         onDispose { cm.unregisterNetworkCallback(callback) }
     }
 
-    // Re-check POST_NOTIFICATIONS on resume, same pattern as ChattyChatScreen's
-    // mic/notification/location gating — never requested by this SDK itself.
+    // Re-check POST_NOTIFICATIONS on resume — never requested by this SDK itself.
     val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
@@ -241,188 +334,172 @@ fun ChattyEmbedScreen(
     }
 
     Box(modifier = modifier.fillMaxSize().background(t.containerBg).statusBarsPadding().imePadding()) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.mediaPlaybackRequiresUserGesture = false
-                    settings.setGeolocationEnabled(true)
-                    // Some OEMs (MIUI included) apply the system "font size"
-                    // accessibility setting to WebView content by default,
-                    // which can throw off spacing/padding that assumes 100%
-                    // text scale — pin it so the page renders exactly as
-                    // designed regardless of the device's display settings.
-                    settings.textZoom = 100
-                    overScrollMode = WebView.OVER_SCROLL_NEVER
-                    isVerticalScrollBarEnabled = false
+        key(embedOrigin) {
+            DisposableEffect(embedOrigin) {
+                onDispose {
+                    filePathCallback?.onReceiveValue(null)
+                    filePathCallback = null
+                    webViewRef?.let { wv ->
+                        wv.removeJavascriptInterface(JS_BRIDGE_NAME)
+                        wv.stopLoading()
+                        wv.webChromeClient = null
+                        wv.webViewClient = WebViewClient()
+                        wv.destroy()
+                    }
+                    webViewRef = null
+                }
+            }
 
-                    val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-                    addJavascriptInterface(
-                        object {
-                            // @JavascriptInterface methods run on a WebView background thread,
-                            // never the main thread — Compose state (pageReady etc.) must only
-                            // be touched from the main thread, hence the post().
-                            @JavascriptInterface
-                            fun postMessage(json: String) {
-                                val msg = try { JSONObject(json) } catch (_: Exception) { return }
-                                mainHandler.post {
-                                    when (msg.optString("type")) {
-                                        "chatty:ready" -> { pageReady = true; onReady?.invoke() }
-                                        "chatty:message" -> onMessage?.invoke()
-                                        "chatty:close" -> onClose?.invoke()
-                                        "chatty-request-notification" ->
-                                            onRequestNotificationPermission?.invoke(
-                                                if (msg.isNull("botName")) null else msg.optString("botName"),
-                                            )
-                                        // chatty-trigger-notification: this SDK doesn't bundle a
-                                        // local-notification dependency (matches ChattyChatScreen's
-                                        // own scope) — watch onMessage and post your own instead.
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.allowFileAccess = false
+                        settings.mediaPlaybackRequiresUserGesture = false
+                        settings.setGeolocationEnabled(true)
+                        settings.textZoom = 100
+                        overScrollMode = WebView.OVER_SCROLL_NEVER
+                        isVerticalScrollBarEnabled = false
+
+                        val mainHandler = Handler(Looper.getMainLooper())
+                        val jsBridge = ChattyAndroidJsBridge(
+                            mainHandler = mainHandler,
+                            onReady = {
+                                pageReady = true
+                                latestOnReady?.invoke()
+                            },
+                            onMessage = { latestOnMessage?.invoke() },
+                            onClose = { latestOnClose?.invoke() },
+                            onRequestNotificationPermission = { botName ->
+                                latestOnRequestNotif?.invoke(botName)
+                            },
+                        )
+                        addJavascriptInterface(jsBridge, JS_BRIDGE_NAME)
+
+                        if (embedOrigin != null && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                            WebViewCompat.addDocumentStartJavaScript(this, BRIDGE_SHIM_JS, setOf(embedOrigin))
+                        }
+
+                        webChromeClient = object : android.webkit.WebChromeClient() {
+                            override fun onGeolocationPermissionsShowPrompt(
+                                origin: String?,
+                                callback: android.webkit.GeolocationPermissions.Callback?,
+                            ) {
+                                if (!chattyOriginsMatch(origin, embedOrigin)) {
+                                    callback?.invoke(origin, false, false)
+                                    return
+                                }
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    android.Manifest.permission.ACCESS_COARSE_LOCATION,
+                                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                                if (!granted) latestOnLocationNeeded?.invoke()
+                                callback?.invoke(origin, granted, false)
+                            }
+
+                            override fun onPermissionRequest(request: android.webkit.PermissionRequest?) {
+                                request ?: return
+                                if (!chattyOriginsMatch(request.origin?.toString(), embedOrigin)) {
+                                    request.deny()
+                                    return
+                                }
+                                val wantsAudio = request.resources.contains(
+                                    android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE,
+                                )
+                                val micGranted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    android.Manifest.permission.RECORD_AUDIO,
+                                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                                if (wantsAudio && micGranted) {
+                                    request.grant(arrayOf(android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                                } else {
+                                    if (wantsAudio) latestOnMicNeeded?.invoke()
+                                    request.deny()
+                                }
+                            }
+
+                            override fun onShowFileChooser(
+                                webView: WebView?,
+                                callback: android.webkit.ValueCallback<Array<Uri>>?,
+                                params: android.webkit.WebChromeClient.FileChooserParams?,
+                            ): Boolean {
+                                val intent = params?.createIntent() ?: return false
+                                filePathCallback?.onReceiveValue(null)
+                                filePathCallback = callback
+                                return try {
+                                    fileChooserLauncher.launch(intent)
+                                    true
+                                } catch (_: Exception) {
+                                    filePathCallback = null
+                                    false
+                                }
+                            }
+
+                            override fun onJsAlert(
+                                view: WebView?,
+                                url: String?,
+                                message: String?,
+                                result: android.webkit.JsResult?,
+                            ): Boolean {
+                                result?.cancel()
+                                return true
+                            }
+                        }
+
+                        webViewClient = object : WebViewClient() {
+                            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
+                                    chattyOriginsMatch(url, embedOrigin)
+                                ) {
+                                    view?.evaluateJavascript(BRIDGE_SHIM_JS, null)
+                                }
+                            }
+
+                            override fun onReceivedError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                error: android.webkit.WebResourceError?,
+                            ) {
+                                if (request?.isForMainFrame == true) loadError = true
+                            }
+
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                            ): Boolean {
+                                val uri = request?.url
+                                return when (chattyClassifyWebViewUrl(uri, embedHost)) {
+                                    ChattyWebViewNavAction.ALLOW_IN_WEBVIEW -> false
+                                    ChattyWebViewNavAction.OPEN_EXTERNALLY -> {
+                                        if (uri != null) openExternally(context, uri)
+                                        true
                                     }
+                                    ChattyWebViewNavAction.BLOCK -> true
                                 }
                             }
-                        },
-                        "ChattyAndroidBridge",
-                    )
-
-                    if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                        WebViewCompat.addDocumentStartJavaScript(this, BRIDGE_SHIM_JS, setOf("*"))
+                        }
+                        tag = reloadKey to embedUrl
+                        loadUrl(embedUrl)
+                        webViewRef = this
                     }
-
-                    // Grants geolocation to the page only when this app already holds
-                    // ACCESS_COARSE_LOCATION — never requests it, same "reflect, never
-                    // request" contract as ChattyChatScreen's location-share button.
-                    webChromeClient = object : android.webkit.WebChromeClient() {
-                        // Forwards the page's own console.log/warn/error to logcat
-                        // (tag "ChattyWebView") — otherwise JS-side failures (e.g. a
-                        // getUserMedia rejection) are invisible outside Chrome DevTools
-                        // remote inspection.
-                        override fun onConsoleMessage(message: android.webkit.ConsoleMessage?): Boolean {
-                            message ?: return false
-                            android.util.Log.d(
-                                "ChattyWebView",
-                                "[${message.messageLevel()}] ${message.message()} (${message.sourceId()}:${message.lineNumber()})",
-                            )
-                            return true
-                        }
-
-                        override fun onGeolocationPermissionsShowPrompt(
-                            origin: String?,
-                            callback: android.webkit.GeolocationPermissions.Callback?,
-                        ) {
-                            val granted = ContextCompat.checkSelfPermission(
-                                context,
-                                android.Manifest.permission.ACCESS_COARSE_LOCATION,
-                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                            if (!granted) onLocationPermissionNeeded?.invoke()
-                            callback?.invoke(origin, granted, false)
-                        }
-
-                        // The composer's mic button calls real getUserMedia({audio:true})
-                        // (EmbedClient.tsx) — WebView blocks it outright without this
-                        // override. Reflects RECORD_AUDIO's already-granted state only;
-                        // never calls ActivityCompat.requestPermissions itself, same
-                        // "reflect, never request" contract as ChattyChatScreen's own
-                        // mic button.
-                        override fun onPermissionRequest(request: android.webkit.PermissionRequest?) {
-                            request ?: return
-                            val wantsAudio = request.resources.contains(android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-                            val micGranted = ContextCompat.checkSelfPermission(
-                                context,
-                                android.Manifest.permission.RECORD_AUDIO,
-                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                            if (wantsAudio && micGranted) {
-                                request.grant(arrayOf(android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE))
-                            } else {
-                                if (wantsAudio) onMicPermissionNeeded?.invoke()
-                                request.deny()
-                            }
-                        }
-
-                        // The attach button's real <input type="file"> (EmbedClient.tsx)
-                        // needs a native file-chooser Activity launched on its behalf —
-                        // WebView cannot show one itself. Not a dangerous runtime
-                        // permission, so this is just wired up outright (no gating).
-                        override fun onShowFileChooser(
-                            webView: WebView?,
-                            callback: android.webkit.ValueCallback<Array<Uri>>?,
-                            params: android.webkit.WebChromeClient.FileChooserParams?,
-                        ): Boolean {
-                            val intent = params?.createIntent() ?: return false
-                            filePathCallback = callback
-                            return try {
-                                fileChooserLauncher.launch(intent)
-                                true
-                            } catch (e: Exception) {
-                                filePathCallback = null
-                                false
-                            }
-                        }
-
-                        // The page's own window.alert() calls (e.g. "Browser push
-                        // notifications are not supported on this browser" — real
-                        // EmbedClient.tsx code, fired because WebView has no
-                        // window.Notification, unlike a real browser tab) render as a
-                        // jarring native AlertDialog otherwise, breaking the native
-                        // feel this screen is meant to have. Every alert this app
-                        // actually needs to surface (chatty-request-notification)
-                        // already comes through the bridge separately, so suppressing
-                        // the raw browser-style dialogs loses nothing.
-                        override fun onJsAlert(
-                            view: WebView?,
-                            url: String?,
-                            message: String?,
-                            result: android.webkit.JsResult?,
-                        ): Boolean {
-                            result?.cancel()
-                            return true
-                        }
+                },
+                update = { view ->
+                    val currentTag = reloadKey to embedUrl
+                    if (view.tag != currentTag) {
+                        view.tag = currentTag
+                        pageReady = false
+                        view.loadUrl(embedUrl)
                     }
-
-                    webViewClient = object : WebViewClient() {
-                        override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                            if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                                // Fallback for old WebView versions — races the page's own
-                                // scripts, but addDocumentStartJavaScript covers all modern ones.
-                                view?.evaluateJavascript(BRIDGE_SHIM_JS, null)
-                            }
-                        }
-                        override fun onReceivedError(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                            error: android.webkit.WebResourceError?,
-                        ) {
-                            if (request?.isForMainFrame == true) loadError = true
-                        }
-                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                            val uri = request?.url ?: return false
-                            if (uri.host == embedHost) return false
-                            return when (uri.scheme) {
-                                "mailto", "tel", "sms" -> {
-                                    openExternally(context, uri); true
-                                }
-                                "http", "https" -> {
-                                    openExternally(context, uri); true
-                                }
-                                else -> false
-                            }
-                        }
-                    }
-                    tag = reloadKey
-                    loadUrl(embedUrl)
-                    webViewRef = this
-                }
-            },
-            update = { view ->
-                if (view.tag != reloadKey) {
-                    view.tag = reloadKey
-                    view.loadUrl(embedUrl)
-                }
-                view.visibility = if (visible) android.view.View.VISIBLE else android.view.View.GONE
-            },
-        )
+                    view.visibility = if (visible) android.view.View.VISIBLE else android.view.View.GONE
+                },
+            )
+        }
         if (!pageReady && visible) {
             Box(Modifier.fillMaxSize().background(t.containerBg), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = t.userBubbleBg)
@@ -438,23 +515,25 @@ private fun hasPostNotificationsPermission(context: android.content.Context): Bo
 
 private fun deliverToPage(webView: WebView?, payload: JSONObject) {
     val js = "window.__chattyDeliver && window.__chattyDeliver(${JSONObject.quote(payload.toString())});"
-    android.util.Log.d("ChattyBridge", "delivering: $payload (webView null? ${webView == null})")
-    webView?.evaluateJavascript(js) { result ->
-        android.util.Log.d("ChattyBridge", "evaluateJavascript result: $result")
-    }
+    webView?.evaluateJavascript(js, null)
 }
 
 private fun openExternally(context: android.content.Context, uri: Uri) {
     try {
         context.startActivity(Intent(Intent.ACTION_VIEW, uri).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
     } catch (_: Exception) {
-        // No app can handle it (e.g. no mail client installed) — silently drop,
-        // matching the web widget's own best-effort target=_blank behavior.
+        // No app can handle it — fail silently without crashing the host app.
     }
 }
 
 @Composable
-private fun OfflineOrErrorState(title: String, body: String?, bg: androidx.compose.ui.graphics.Color, fg: androidx.compose.ui.graphics.Color, onRetry: () -> Unit) {
+private fun OfflineOrErrorState(
+    title: String,
+    body: String?,
+    bg: androidx.compose.ui.graphics.Color,
+    fg: androidx.compose.ui.graphics.Color,
+    onRetry: () -> Unit,
+) {
     Box(Modifier.fillMaxSize().background(bg), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(title, color = fg, style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
@@ -476,6 +555,7 @@ fun ChattyVoiceScreen(
     baseUrl: String = CHATTY_DEFAULT_EMBED_BASE_URL,
     onReady: (() -> Unit)? = null,
     onClose: (() -> Unit)? = null,
+    onMicPermissionNeeded: (() -> Unit)? = null,
 ) {
     ChattyEmbedScreen(
         botId = botId,
@@ -484,5 +564,6 @@ fun ChattyVoiceScreen(
         voiceOnly = true,
         onReady = onReady,
         onClose = onClose,
+        onMicPermissionNeeded = onMicPermissionNeeded,
     )
 }

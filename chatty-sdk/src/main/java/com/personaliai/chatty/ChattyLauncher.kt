@@ -41,6 +41,8 @@ fun ChattyLauncher(
     onMicPermissionNeeded: (() -> Unit)? = null,
     /** Forwarded to [ChattyEmbedScreen]'s onLocationPermissionNeeded — see its doc for details. */
     onLocationPermissionNeeded: (() -> Unit)? = null,
+    /** Optional override for the widget embed host when distinct from [baseUrl]. */
+    embedBaseUrl: String? = null,
 ) {
     var open by remember { mutableStateOf(false) }
     var unread by remember { mutableStateOf(0) }
@@ -54,7 +56,15 @@ fun ChattyLauncher(
     var avatarUrl by remember { mutableStateOf<String?>(null) }
     var logoUrl by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(botId) {
+    val resolvedEmbedBaseUrl = remember(baseUrl, embedBaseUrl) {
+        embedBaseUrl ?: if (baseUrl.trimEnd('/') == CHATTY_DEFAULT_BASE_URL) {
+            CHATTY_DEFAULT_EMBED_BASE_URL
+        } else {
+            baseUrl
+        }
+    }
+
+    LaunchedEffect(botId, baseUrl, host) {
         try {
             val theme = ChattyClient(botId, baseUrl, host).getTheme()
             designId = chattyNormalizeWidgetStyle(theme.widgetStyle)
@@ -166,12 +176,14 @@ fun ChattyLauncher(
             ChattyEmbedScreen(
                 botId = botId,
                 modifier = Modifier.fillMaxSize(),
+                baseUrl = resolvedEmbedBaseUrl,
                 onMessage = { if (!open) unread++ },
                 onClose = { open = false },
                 onRequestNotificationPermission = onRequestNotificationPermission,
                 onMicPermissionNeeded = onMicPermissionNeeded,
                 onLocationPermissionNeeded = onLocationPermissionNeeded,
                 visible = open,
+                apiBaseUrl = baseUrl,
             )
         }
     }

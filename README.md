@@ -2,11 +2,12 @@
 
 # Chatty Android SDK
 
-**Native Jetpack Compose chat UI for [Chatty](https://github.com/PersonaliAI/chatty) — zero WebView, zero compromise.**
+**Jetpack Compose UI & Kotlin API client for [Chatty](https://github.com/PersonaliAI/chatty).**
 
-Drop a fully native, on-brand support chat into any Android app in minutes. Talks directly to
-the same `/api/widget/*` backend as the Chatty web widget, and renders every bubble, avatar, and
-composer with real Compose UI — fast, themeable, and indistinguishable from the rest of your app.
+Drop an on-brand AI support chat and LiveKit voice surface into any Android app in minutes — choose
+between the pure Jetpack Compose [`ChattyChatScreen`](#chattychatscreen) talking directly to
+`/api/widget/*`, or the hardened full-parity [`ChattyEmbedScreen`](#chattyembedscreen) /
+[`ChattyLauncher`](#chattylauncher) / [`ChattyVoiceScreen`](#chattyvoicescreen) surfaces.
 
 [![CI](https://github.com/PersonaliAI/chatty-android-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/PersonaliAI/chatty-android-sdk/actions/workflows/ci.yml)
 [![Release](https://jitpack.io/v/PersonaliAI/chatty-android-sdk.svg)](https://jitpack.io/#PersonaliAI/chatty-android-sdk)
@@ -15,19 +16,9 @@ composer with real Compose UI — fast, themeable, and indistinguishable from th
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?logo=kotlin&logoColor=white)](#requirements)
 [![Stars](https://img.shields.io/github/stars/PersonaliAI/chatty-android-sdk?style=social)](https://github.com/PersonaliAI/chatty-android-sdk/stargazers)
 
-[Install](#install) · [Quick start](#quick-start) · [Design gallery](#design-gallery) · [API reference](#api-reference) · [Example app](#example-app)
+[Install](#install) · [Quick start](#quick-start) · [Design gallery](#design-gallery) · [API reference](#api-reference) · [Permissions](#permissions) · [Example app](#example-app)
 
 </div>
-
-## LiveKit voice
-
-Call `ChattyClient(botId).createVoiceToken(sessionId)` and connect the returned
-token with the official LiveKit Android client. `ChattyEmbedScreen` already
-includes the complete widget voice UI and real-time transcript for hosts that
-prefer zero native LiveKit setup.
-
-For a standalone screen, use `ChattyVoiceScreen(botId = "…")`; it loads the
-same official LiveKit UI in voice-only mode.
 
 ---
 
@@ -35,21 +26,24 @@ same official LiveKit UI in voice-only mode.
 
 | | |
 |---|---|
-| **No WebView, anywhere** | Every bubble, avatar, and the composer are real `@Composable`s — no iframe, no JS bridge, no WebView memory overhead. |
-| **Matches your dashboard automatically** | Fetches the bot's theme and renders with the exact colors, corner radii, and launcher shape chosen in the dashboard — no manual styling. |
-| **Two integration shapes** | A floating [`ChattyLauncher`](#chattylauncher) bubble + dialog, or an embedded [`ChattyChatScreen`](#chattychatscreen) inside your own layout. |
-| **A real composer, not a stub** | Full-Unicode emoji picker (search + categories + skin tones, via androidx.emoji2), animated attach menu (camera, gallery, documents, location), and mic-to-text voice notes — built in, not bolted on. |
-| **Small dependency footprint** | OkHttp, Coil, and Jetpack Compose Material3. Nothing else. |
+| **Two UI modes — native Compose or full-parity embed** | Use [`ChattyChatScreen`](#chattychatscreen) for a 100% native Jetpack Compose UI (with SSE token streaming, CommonMark + GFM tables + LaTeX math, emoji picker, attachments, and mic transcription), or [`ChattyEmbedScreen`](#chattyembedscreen) / [`ChattyLauncher`](#chattylauncher) for pixel-for-pixel parity with the hosted web widget inside a hardened, origin-locked WebView. |
+| **Credentialed visitor identity & push support** | [`ChattyClient`](#chattyclient) and [`ChattyViewModel`](#chattyviewmodel) support capability-backed `ci-*` sessions (`POST /api/widget/identity` + `X-Chatty-Visitor`), customer-signed JWT verification (`identify()`), session revocation (`logout()`), encrypted local storage via Android Keystore, and push token registration (`registerPushToken()`). |
+| **LiveKit voice ready** | Call `ChattyClient(botId).createVoiceToken(...)` (with `roomNonce` & `voiceLanguage`), `getVoiceConfig()`, `keepaliveVoice()`, and `resetVoiceSession()` for native LiveKit integration — or drop in [`ChattyVoiceScreen`](#chattyvoicescreen) for a turnkey voice-only surface. |
+| **Zero forced dangerous permissions** | The SDK manifest declares only `INTERNET` and `ACCESS_NETWORK_STATE`. Optional mic, notification, and location capabilities are strictly opt-in in your host app's manifest. |
+| **Matches your dashboard automatically** | Fetches the bot's theme and renders with all 10 Chatty design presets, custom per-section color overrides, corner radii, and launcher shapes chosen in the dashboard. |
 
 ## Install
 
-> [!NOTE]
-> **Use `v1.2.0` or later.** `v1.0.0`–`v1.0.2` predate fixes that were needed for the SDK, the
-> example app, and CI to actually build cleanly. Full history in the
-> [releases](https://github.com/PersonaliAI/chatty-android-sdk/releases) — every tag from
-> `v1.0.3` onward is CI-verified green before it ships.
+### Via Maven Central
 
-### Via JitPack — works today, no account needed
+```kotlin
+// app/build.gradle.kts
+dependencies {
+    implementation("com.personaliai:chatty-android-sdk:1.2.3")
+}
+```
+
+### Via JitPack
 
 ```kotlin
 // settings.gradle.kts
@@ -65,26 +59,9 @@ dependencyResolutionManagement {
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation("com.github.PersonaliAI:chatty-android-sdk:v1.2.0")
+    implementation("com.github.PersonaliAI:chatty-android-sdk:v1.2.3")
 }
 ```
-
-<details>
-<summary><strong>Via Maven Central</strong> (published, but currently lagging behind JitPack)</summary>
-
-<br>
-
-Live at `com.personaliai:chatty-android-sdk`, but stuck at `1.0.0` — later releases haven't been
-pushed through `release.yml` yet. Use the JitPack coordinate above for the latest fixes until this
-catches up.
-
-```kotlin
-dependencies {
-    implementation("com.personaliai:chatty-android-sdk:1.0.0")
-}
-```
-
-</details>
 
 <details>
 <summary><strong>As a local module</strong> (building from source)</summary>
@@ -110,8 +87,8 @@ dependencies {
 
 Find your bot ID in the Chatty dashboard under **Embed & Integrate → Android SDK**.
 
-**Floating launcher** *(recommended)* — a bubble that expands into a full-screen chat dialog, the
-native equivalent of the web widget's launcher button:
+**Floating launcher** *(recommended)* — a themed floating bubble that opens a persistent full-screen
+[`ChattyEmbedScreen`](#chattyembedscreen) panel without reloading on reopen:
 
 ```kotlin
 @Composable
@@ -123,7 +100,7 @@ fun AppRoot() {
 }
 ```
 
-**Embedded full-screen chat** — place it directly in your own navigation, e.g. as a "Support" tab:
+**Pure Jetpack Compose full-screen chat** — zero WebView, streams replies token-by-token over SSE:
 
 ```kotlin
 @Composable
@@ -132,13 +109,23 @@ fun SupportScreen() {
 }
 ```
 
+**Standalone LiveKit voice screen**:
+
+```kotlin
+@Composable
+fun VoiceSupportScreen(onRequestMic: () -> Unit) {
+    ChattyVoiceScreen(
+        botId = "YOUR_BOT_ID",
+        modifier = Modifier.fillMaxSize(),
+        onMicPermissionNeeded = onRequestMic,
+    )
+}
+```
+
 ## Design gallery
 
 The SDK ships all 10 Chatty widget designs as Compose color/radius tokens, ported 1:1 from the
-web widget's `globals.css`, so a native screen looks like whatever design is chosen in the
-dashboard rather than one generic look. No configuration required — the SDK fetches the bot's
-theme and resolves the matching token set automatically, including legacy `widget_style` IDs
-from older presets.
+web widget's `globals.css`, including legacy `widget_style` IDs and dashboard `color_scheme` overrides.
 
 | Design | Accent |
 |---|---|
@@ -153,9 +140,6 @@ from older presets.
 | `neubrutalism` | ![#ff3d67](https://img.shields.io/badge/%20-ff3d67?style=flat-square&color=ff3d67) |
 | `luxury-editorial` | ![#161412](https://img.shields.io/badge/%20-161412?style=flat-square&color=161412) |
 
-Font pairing (each web design uses a distinct Google Font) is intentionally out of scope for
-this release; color, radius, and header/bubble treatment carry most of a design's identity.
-
 ## API reference
 
 ### `ChattyLauncher`
@@ -168,24 +152,60 @@ fun ChattyLauncher(
     host: String? = null,
     position: ChattyPosition = ChattyPosition.BOTTOM_END,
     color: Color? = null,
-    onNotificationBellPress: (() -> Unit)? = null,
-    enableVoiceNotes: Boolean = true,
-    enableNotificationBell: Boolean = true,
-    enableLocationSharing: Boolean = true,
+    onRequestNotificationPermission: ((botName: String?) -> Unit)? = null,
+    onMicPermissionNeeded: (() -> Unit)? = null,
+    onLocationPermissionNeeded: (() -> Unit)? = null,
+    embedBaseUrl: String? = null,
 )
 ```
 
 | Param | Description |
 |---|---|
 | `botId` | **Required.** Your bot's ID from the dashboard. |
-| `baseUrl` | Chatty backend base URL. Defaults to the production API. |
-| `host` | Advisory only — sent to the backend but not used for access control. See [Notes](#notes). |
-| `position` | Corner the bubble docks to. Default `BOTTOM_END`. |
-| `color` | Overrides the launcher color. Defaults to the active design's accent color. |
-| `onNotificationBellPress` | Forwarded to `ChattyChatScreen`'s header notification bell. See [Notes](#notes). |
-| `enableVoiceNotes` | Forwarded to `ChattyChatScreen`. See [Permissions](#permissions). |
-| `enableNotificationBell` | Forwarded to `ChattyChatScreen`. See [Permissions](#permissions). |
-| `enableLocationSharing` | Forwarded to `ChattyChatScreen`. See [Permissions](#permissions). |
+| `baseUrl` | Chatty API base URL. Defaults to `https://api.chatty.personaliai.com`. Forwarded to `ChattyEmbedScreen` for custom/self-hosted deployments. |
+| `host` | Advisory host string forwarded to theme requests (not used for access control). |
+| `position` | Corner the launcher bubble docks to (`BOTTOM_END` or `BOTTOM_START`). |
+| `color` | Overrides the launcher button color. Defaults to the bot's dashboard design/override. |
+| `onRequestNotificationPermission` | Forwarded to `ChattyEmbedScreen` when the user taps enable notifications. |
+| `onMicPermissionNeeded` | Forwarded to `ChattyEmbedScreen` when the user taps the mic button without `RECORD_AUDIO`. |
+| `onLocationPermissionNeeded` | Forwarded to `ChattyEmbedScreen` when the user taps Share Location without `ACCESS_COARSE_LOCATION`. |
+| `embedBaseUrl` | Optional embed web origin override when your hosted embed UI and API live on different custom domains. |
+
+### `ChattyEmbedScreen` & `ChattyVoiceScreen`
+
+```kotlin
+@Composable
+fun ChattyEmbedScreen(
+    botId: String,
+    modifier: Modifier = Modifier,
+    baseUrl: String = CHATTY_DEFAULT_EMBED_BASE_URL,
+    voiceOnly: Boolean = false,
+    onReady: (() -> Unit)? = null,
+    onMessage: (() -> Unit)? = null,
+    onClose: (() -> Unit)? = null,
+    onRequestNotificationPermission: ((botName: String?) -> Unit)? = null,
+    onMicPermissionNeeded: (() -> Unit)? = null,
+    onLocationPermissionNeeded: (() -> Unit)? = null,
+    visible: Boolean = true,
+    apiBaseUrl: String = ...,
+)
+
+@Composable
+fun ChattyVoiceScreen(
+    botId: String,
+    modifier: Modifier = Modifier,
+    baseUrl: String = CHATTY_DEFAULT_EMBED_BASE_URL,
+    onReady: (() -> Unit)? = null,
+    onClose: (() -> Unit)? = null,
+    onMicPermissionNeeded: (() -> Unit)? = null,
+)
+```
+
+WebView hardening built in:
+- Origin-scoped document-start JS bridge (`setOf(embedOrigin)`) with R8/ProGuard consumer rules preserving `ChattyAndroidJsBridge`.
+- Fail-closed navigation policy: only HTTPS (or `http://localhost` / `http://127.0.0.1`) on the embed host stays in the WebView; external `http`/`https`/`mailto`/`tel` links open in system apps; `file:`, `javascript:`, `content:`, `data:`, `intent:`, and unknown schemes are blocked.
+- Permission and geolocation requests verify that the requesting origin strictly matches the embed origin before reflecting already-granted host permissions.
+- Full `WebView` teardown (`removeJavascriptInterface`, `stopLoading()`, `destroy()`) on disposal.
 
 ### `ChattyChatScreen`
 
@@ -206,115 +226,99 @@ fun ChattyChatScreen(
 )
 ```
 
-| Param | Description |
-|---|---|
-| `botId` | **Required.** Your bot's ID from the dashboard. |
-| `baseUrl` | Chatty backend base URL. Defaults to the production API. |
-| `host` | Advisory only — sent to the backend but not used for access control. See [Notes](#notes). |
-| `hostKey` | Storage key used to namespace the locally persisted conversation. |
-| `modifier` | Standard Compose `Modifier` for sizing/placement. |
-| `onMessage` | Called for every inbound message — useful for unread badges or analytics. |
-| `onNotificationBellPress` | Header notification-bell button tapped (only shown once `POST_NOTIFICATIONS` is already granted). See [Notes](#notes). |
-| `onClose` | Renders a close (✕) button in the header when set. `ChattyLauncher` passes this for you; set it yourself only if you're embedding `ChattyChatScreen` directly inside your own dialog/sheet. |
-| `enableVoiceNotes` | Default `true`. Gates the composer's mic button on `RECORD_AUDIO` already being granted — set `false` to hide it regardless of permission state. See [Permissions](#permissions). |
-| `enableNotificationBell` | Default `true`. Gates the header's bell button on `POST_NOTIFICATIONS` already being granted — set `false` to hide it regardless of permission state. See [Permissions](#permissions). |
-| `enableLocationSharing` | Default `true`. Gates the attach menu's Location option on `ACCESS_COARSE_LOCATION` already being granted — set `false` to hide it regardless of permission state. See [Permissions](#permissions). |
+- Pure Jetpack Compose UI — streams replies live via `sendTextStream()` with automatic fallback to `sendMessage()`.
+- Supports IME Send (`KeyboardActions`), CommonMark + GFM tables + LaTeX math (with URL scheme validation allowing only `https:`, `http:`, `mailto:`), emoji picker, attachments, and voice note transcription.
+- Releases `MediaRecorder` and cleans temporary cache files automatically in `DisposableEffect`.
 
-### Notes
+### `ChattyClient`
 
-<details open>
-<summary><strong id="permissions">Permissions — what this SDK declares, and how to opt out</strong></summary>
+```kotlin
+val client = ChattyClient(
+    botId = "YOUR_BOT_ID",
+    baseUrl = CHATTY_DEFAULT_BASE_URL, // optional
+    host = null,                        // optional
+    initialVisitorToken = null,         // optional
+)
 
-<br>
+// 1. Credentialed visitor session (attaches X-Chatty-Visitor automatically to all /api/widget/* calls)
+val identity = client.ensureIdentity()
+// Or bind a customer-signed HS256 identity JWT:
+val verified = client.identify(signedIdentityJwt)
+// Revoke session family on sign-out:
+client.logout()
 
-The SDK's own `AndroidManifest.xml` declares three dangerous/runtime-gated permissions, all of
-which get merged into your app's manifest automatically by the Android Gradle Plugin. Camera and
-Photo Library/Documents aren't in this table — they need no permission at all (system camera
-intent, Storage Access Framework pickers):
+// 2. Streaming chat (SSE) & non-streaming chat
+val streamResult = client.sendMessageStream(
+    sessionId = identity.sessionId,
+    text = "Hello!",
+    onPaused = { /* human agent took over */ },
+) { token ->
+    print(token)
+}
+val reply = client.sendMessage(identity.sessionId, "Hello!")
 
-| Permission | Risk | Used for | Button shown when |
-|---|---|---|---|
-| `RECORD_AUDIO` | Dangerous | Composer mic button → voice-note transcription | Already granted, and `enableVoiceNotes` (default `true`) |
-| `POST_NOTIFICATIONS` | Runtime-gated (Android 13+) | Header bell button → `onNotificationBellPress` | Already granted (or pre-13, where it's implicit), and `enableNotificationBell` (default `true`) |
-| `ACCESS_COARSE_LOCATION` | Dangerous | Attach menu's Location option → drops a Google Maps link into the composer text | Already granted, and `enableLocationSharing` (default `true`) |
+// 3. Push notifications, feedback, CSAT
+client.registerPushToken(token = fcmToken, platform = "android", deviceId = deviceId)
+client.submitFeedback(identity.sessionId, rating = "up") // "up" | "down"
+client.submitCsat(identity.sessionId, rating = 5, comment = "Super helpful!")
 
-**This SDK never calls the OS permission dialog itself, for any of these three.** Each button/menu
-option above simply doesn't render until its permission is already granted — no silently-failing
-button, and no system dialog popping up from code your app doesn't own the timing of. Your app is
-responsible for actually requesting `RECORD_AUDIO`/`POST_NOTIFICATIONS`/`ACCESS_COARSE_LOCATION`
-(its own `rememberLauncherForActivityResult(RequestPermission())`, wherever and whenever fits your
-own onboarding/permission-priming flow); once granted, the corresponding button appears
-automatically (re-checked whenever the screen resumes — including right after your app's own
-permission dialog resolves). Set the matching `enable*` param to `false` if you don't want the
-button to ever appear, independent of permission state.
-
-If you also need the permission gone from your app's own merged manifest (e.g. for a Play Store
-Data Safety form, or a security review that flags any declared dangerous permission), add an
-explicit removal to your app's `AndroidManifest.xml`:
-
-```xml
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
-    <uses-permission android:name="android.permission.RECORD_AUDIO" tools:node="remove" />
-</manifest>
+// 4. LiveKit voice
+val voiceConfig = client.getVoiceConfig()
+val voiceToken = client.createVoiceToken(
+    sessionId = identity.sessionId,
+    participantName = "Alex",
+    roomNonce = "reconnect-nonce-1234",
+    voiceLanguage = "en-US",
+)
+client.keepaliveVoice()
+client.resetVoiceSession()
 ```
 
-Do this only alongside the matching `enable*` param set to `false` (e.g. `enableVoiceNotes =
-false` for `RECORD_AUDIO`) — removing a manifest permission while still showing its button leaves
-a dead button whose permission request will always fail.
+### `ChattyViewModel` & Pluggable Encrypted Storage
 
-</details>
+`ChattyViewModel` exposes `identify(identityToken)`, `logout()`, `registerPushToken(token, platform, deviceId)`, `sendTextStream(text)`, `sendText(text)`, `sendImage(...)`, `transcribeVoiceNote(...)`, and `clearChat()`.
 
-<details open>
-<summary><strong>Security — <code>bot_id</code> and domain restriction</strong></summary>
+By default, all SDK state is consolidated into `chatty_sdk_prefs` and sensitive visitor credentials are encrypted at rest with Android Keystore AES-256-GCM (`KeystoreEncryptedChattyStorage`). Host apps can plug in a custom storage implementation (such as `EncryptedSharedPreferences`) globally via `ChattySession.storageProvider`:
 
-<br>
+```kotlin
+ChattySession.storageProvider = { context ->
+    SharedPreferencesChattyStorage(myEncryptedSharedPreferences)
+}
+```
 
-`bot_id` is not a secret — it's extractable from any client, web or mobile. Domain restriction
-(`allowed_domains` in the dashboard) is enforced by the backend as a **rate-limit tier**, not a
-hard reject: verified web traffic gets 30 msgs/60s per bot+IP, everything else (including all
-mobile SDK traffic — there's no way for a native app to obtain a "verified" token the way a
-browser's `Referer` allows) gets throttled to 5 msgs/120s. The `host` param this SDK sends is
-advisory only and isn't used for access control. If your bot is mobile-primary, leave
-`allowed_domains` empty to get the normal 30/60s tier instead.
+## Permissions
 
-</details>
+The SDK's own `AndroidManifest.xml` declares **only** two normal (install-time) permissions:
 
-<details>
-<summary><strong>Notification bell — what it does and doesn't do</strong></summary>
+- `android.permission.INTERNET`
+- `android.permission.ACCESS_NETWORK_STATE`
 
-<br>
+**No dangerous permissions are merged into your app automatically.** If you want to enable optional
+mic, notification-bell, or location-sharing features, declare the corresponding permissions in **your
+host app's** `AndroidManifest.xml` and request them at runtime from your own UI (or inside the
+`onMicPermissionNeeded` / `onRequestNotificationPermission` / `onLocationPermissionNeeded` callbacks):
 
-Only rendered once `POST_NOTIFICATIONS` is already granted (Android 13+ only — older versions
-grant it at install time, so the bell always shows there); tapping it just calls
-`onNotificationBellPress` — the SDK never requests the permission itself, see
-[Permissions](#permissions). That's as far as this SDK goes.
-Actually *delivering* a push when a reply arrives while the app is backgrounded needs a push
-provider wired up at the app level — either Firebase Cloud Messaging directly (free, no third
-party) or a wrapper like OneSignal (adds a dashboard/API for managing sends, at the cost of
-another vendor). Either way it's the same shape of work: register the device's push token, send
-it to your own backend, store it against the session/user, and have your backend call
-FCM/OneSignal's send API when a new assistant/agent message lands for a session that isn't
-actively polling. None of that exists yet — it's backend work in `chatty-backend`, not something
-this client SDK can add on its own.
+```xml
+<!-- Host app AndroidManifest.xml — declare only the optional capabilities you want -->
+<uses-permission android:name="android.permission.RECORD_AUDIO" />
+<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" /> <!-- needed for WebView audio routing -->
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+```
 
-</details>
+| Optional permission | Used for | SDK behavior when not granted |
+|---|---|---|
+| `RECORD_AUDIO` (+ `MODIFY_AUDIO_SETTINGS` for WebView) | Voice notes in `ChattyChatScreen` & LiveKit/mic in `ChattyEmbedScreen`/`ChattyVoiceScreen` | Hidden in `ChattyChatScreen`; triggers `onMicPermissionNeeded` in `ChattyEmbedScreen`/`ChattyVoiceScreen` |
+| `POST_NOTIFICATIONS` (Android 13+) | Notification bell in `ChattyChatScreen` & notification toggle in `ChattyEmbedScreen` | Hidden in `ChattyChatScreen`; triggers `onRequestNotificationPermission` in `ChattyEmbedScreen` |
+| `ACCESS_COARSE_LOCATION` | Share Location option in attach menu | Hidden in `ChattyChatScreen`; triggers `onLocationPermissionNeeded` in `ChattyEmbedScreen` |
 
-- Lead capture and meeting booking happen conversationally (the assistant decides to ask/act) —
-  there's no separate REST call to trigger them from the SDK.
-- Polling for human-agent takeover messages runs every 4s while `ChattyChatScreen` is composed,
-  matching the web widget's behavior.
-- Conversation history is persisted locally (`SharedPreferences`), mirroring the web widget's
-  `localStorage` cache, so a returning user sees their prior messages.
+Camera and Photo Library/Document pickers use system intents and Storage Access Framework (`OpenDocument` / `GetContent` / `TakePicturePreview`) and require no runtime storage or camera permissions.
 
 ## Example app
 
-[`chatty-example-app/`](chatty-example-app) is a minimal, runnable Compose app demonstrating both
-integration styles side by side — open it in Android Studio, hit run, and try the floating
-launcher and the embedded full-screen chat against a live demo bot. It's its own Gradle root
-(built by Android Studio's project wizard, so it starts from current, known-compatible
-Gradle/AGP/JDK defaults) that pulls in `:chatty-sdk` as a sibling-directory source dependency —
-open `chatty-example-app/`, not the repo root, in Android Studio.
+[`chatty-example-app/`](chatty-example-app) is a runnable Compose app demonstrating both the floating
+launcher and full-screen embedded chat with opt-in contextual runtime permissions. Open
+`chatty-example-app/` in Android Studio or run:
 
 ```bash
 cd chatty-example-app && ./gradlew :app:installDebug
@@ -324,10 +328,8 @@ cd chatty-example-app && ./gradlew :app:installDebug
 
 - `minSdk 24+`
 - Kotlin, Jetpack Compose (Material3)
-- OkHttp, Coil (image loading) — pulled in automatically as transitive dependencies
 - **[Core library desugaring](https://developer.android.com/studio/write/java8-support#library-desugaring)
-  enabled in your app module** — the SDK uses `java.time` APIs desugared down to `minSdk 24`, and
-  the Android Gradle Plugin enforces that any consumer of an AAR built this way opts in too:
+  enabled in your app module** (`java.time` desugared down to `minSdk 24`):
 
   ```kotlin
   // app/build.gradle.kts

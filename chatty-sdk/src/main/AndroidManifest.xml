@@ -3,41 +3,14 @@
     <!-- ChattyEmbedScreen's offline-detection retry screen (ConnectivityManager).
          Normal/install-time permission — no runtime prompt involved. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- For the composer's mic button (voice-note transcription). Requested at
-         runtime before recording — declaring it here just makes it mergeable
-         into consuming apps' manifests. The SDK only ever calls the runtime
-         request if the mic button is actually shown; pass
-         enableVoiceNotes = false to ChattyChatScreen/ChattyLauncher to hide
-         it and guarantee this is never requested. If you also want it gone
-         from your app's own merged permission list (e.g. for a Play Store
-         data-safety form), add
-         `<uses-permission android:name="android.permission.RECORD_AUDIO" tools:node="remove" />`
-         to your own AndroidManifest.xml. -->
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <!-- Normal permission (no runtime prompt) — WebView's Chromium audio
-         manager needs this to route the audio session correctly for
-         getUserMedia({audio:true}) recording (ChattyEmbedScreen's composer
-         mic button); without it, Chromium logs "Unable to select
-         communication device!" and audio capture silently fails even
-         though RECORD_AUDIO itself is granted. -->
-    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
-    <uses-feature android:name="android.hardware.microphone" android:required="false" />
-    <!-- For the header's notification-bell button, which requests this at
-         runtime on Android 13+ before invoking onNotificationBellPress. This
-         is only the local permission ask — actually delivering a push when a
-         reply arrives while backgrounded needs FCM/APNs (or a wrapper like
-         OneSignal) wired up separately at the app level. Pass
-         enableNotificationBell = false to hide the button and guarantee this
-         is never requested; use tools:node="remove" (see above) to drop it
-         from your merged manifest entirely. -->
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- For the attach menu's "Location" option, which requests this at runtime before dropping
-         a Google Maps link into the composer text (matching the web widget — not a special
-         message type, and not auto-sent). Pass enableLocationSharing = false to hide the option
-         and guarantee this is never requested; use tools:node="remove" (see above) to drop it
-         from your merged manifest entirely. Coarse (not fine) accuracy is enough for a
-         conversational "share your general location" feature. -->
-    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
+    <!-- Optional host-app features (voice notes / WebView voice, push notifications,
+         location sharing) require the host app to explicitly opt in by declaring
+         RECORD_AUDIO (+ MODIFY_AUDIO_SETTINGS for WebView audio routing),
+         POST_NOTIFICATIONS, and/or ACCESS_COARSE_LOCATION in its own AndroidManifest.xml
+         and requesting them at runtime. This SDK never merges dangerous permissions into
+         consuming apps automatically. See README.md's Permissions section. -->
+
     <!-- Camera capture goes through an implicit intent to the system camera
          app (ActivityResultContracts.TakePicturePreview), so no CAMERA
          permission is needed here. -->

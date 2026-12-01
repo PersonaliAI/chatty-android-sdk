@@ -3,21 +3,32 @@ package com.personaliai.chatty
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.io.File
-import java.time.Instant
-import java.util.UUID
-
-import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.time.Instant
+import java.util.TimeZone
+import java.util.UUID
 
 enum class ChattyRole { USER, ASSISTANT, AGENT }
+
+/**
+ * Maps the backend `/api/widget/poll` `sender` field onto a [ChattyRole].
+ * The backend stores human agent replies with `sender = "human"`; `"agent"` is also accepted
+ * for backward compatibility.
+ */
+internal fun chattyMapPollSenderToRole(sender: String?): ChattyRole =
+    when (sender?.lowercase()) {
+        "human", "agent" -> ChattyRole.AGENT
+        else -> ChattyRole.ASSISTANT
+    }
 
 data class ChattyMessage(
     val id: String = UUID.randomUUID().toString(),
@@ -35,14 +46,15 @@ data class ChattyMessage(
         fileUrl?.let { json.put("fileUrl", it) }
         return json
     }
+
     companion object {
         fun fromJson(json: JSONObject): ChattyMessage {
             return ChattyMessage(
-                id = json.optString("id", UUID.randomUUID().toString()),
-                role = ChattyRole.valueOf(json.optString("role", ChattyRole.USER.name)),
-                text = json.optString("text", ""),
-                createdAt = json.optString("createdAt", Instant.now().toString()),
-                fileUrl = json.optString("fileUrl", null).takeIf { it?.isNotEmpty() == true }
+                id = json.optNullableString("id") ?: UUID.randomUUID().toString(),
+                role = ChattyRole.valueOf(json.optNullableString("role") ?: ChattyRole.USER.name),
+                text = json.optNullableString("text") ?: "",
+                createdAt = json.optNullableString("createdAt") ?: Instant.now().toString(),
+                fileUrl = json.optNullableString("fileUrl")?.takeIf { it.isNotEmpty() },
             )
         }
     }
@@ -72,9 +84,9 @@ data class ChattyUiState(
 )
 
 /**
- * Drives a full Chatty conversation: loads bot theme/config, manages the
- * persistent session id, sends messages, and polls for human-agent replies
- * every 4s — the native-SDK equivalent of widget.js's embed iframe lifecycle.
+ * Drives a full Chatty conversation: loads bot theme/config, establishes a credentialed
+ * `ci-*` visitor session, streams messages over SSE with non-streaming fallback, and polls
+ * for human-agent replies every 4s.
  */
 class ChattyViewModel(
     application: Application,
@@ -84,33 +96,55 @@ class ChattyViewModel(
     private val hostKey: String = "app",
     private val pollIntervalMs: Long = 4000L,
     // Real IANA zone (e.g. "Asia/Colombo"), not a literal "UTC" default — the
-    // assistant uses this to skip asking the visitor for their timezone (see
-    // widget_brain.py's scheduling prompt), same as the web widget already does
-    // via Intl.DateTimeFormat().resolvedOptions().timeZone.
-    private val visitorTimezone: String = java.util.TimeZone.getDefault().id,
+    // assistant uses this to skip asking the visitor for their timezone.
+    private val visitorTimezone: String = TimeZone.getDefault().id,
     private val onMessage: ((ChattyMessage) -> Unit)? = null,
+    private val storage: ChattyStorage? = null,
 ) : AndroidViewModel(application) {
 
     private val client = ChattyClient(botId, baseUrl, host)
     private var sessionId: String? = null
     private var lastPollAt: String = Instant.now().toString()
 
+    val currentSessionId: String?
+        get() = sessionId
+
     private val _state = MutableStateFlow(ChattyUiState())
     val state: StateFlow<ChattyUiState> = _state.asStateFlow()
 
     private fun persistMessages(messages: List<ChattyMessage>) {
         val toStore = messages.takeLast(100)
-        val prefs = getApplication<Application>().getSharedPreferences("chatty_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putString("chatty_msgs_${botId}_${hostKey}", toStore.toJsonArray().toString()).apply()
+        ChattySession.saveMessagesJson(
+            context = getApplication(),
+            botId = botId,
+            hostKey = hostKey,
+            json = toStore.toJsonArray().toString(),
+            storage = storage,
+        )
+    }
+
+    private suspend fun ensureCredentialedSession(): String {
+        val app = getApplication<Application>()
+        return try {
+            val identity = client.ensureIdentity()
+            if (identity.sessionId.isNotBlank() && identity.visitorToken.isNotBlank()) {
+                ChattySession.saveVisitorCredentials(app, botId, hostKey, identity, storage)
+                identity.sessionId
+            } else {
+                sessionId ?: ChattySession.getOrCreateSessionId(app, botId, hostKey)
+            }
+        } catch (_: Exception) {
+            // Gracefully fall back if talking to an older self-hosted backend without /api/widget/identity.
+            sessionId ?: ChattySession.getOrCreateSessionId(app, botId, hostKey)
+        }
     }
 
     init {
-        val prefs = application.getSharedPreferences("chatty_prefs", Context.MODE_PRIVATE)
-        val cachedMsgsString = prefs.getString("chatty_msgs_${botId}_${hostKey}", null)
+        val cachedMsgsString = ChattySession.loadMessagesJson(application, botId, hostKey, storage)
         val cachedMsgs = if (cachedMsgsString != null) {
             try {
                 jsonArrayToChattyMessages(JSONArray(cachedMsgsString))
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 emptyList()
             }
         } else {
@@ -118,10 +152,15 @@ class ChattyViewModel(
         }
         _state.update { it.copy(messages = cachedMsgs) }
 
+        ChattySession.getVisitorCredentials(application, botId, hostKey, storage)?.let { creds ->
+            sessionId = creds.sessionId
+            client.setVisitorCredentials(creds.sessionId, creds.visitorToken)
+        }
+
         viewModelScope.launch {
             try {
                 val theme = client.getTheme()
-                sessionId = ChattySession.getOrCreateSessionId(application, botId, hostKey)
+                sessionId = ensureCredentialedSession()
                 val welcome = theme.welcomeMessage?.let {
                     listOf(ChattyMessage(id = "welcome", role = ChattyRole.ASSISTANT, text = it))
                 } ?: emptyList()
@@ -133,6 +172,7 @@ class ChattyViewModel(
                 }
                 startPolling()
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 _state.update { it.copy(error = e.message ?: "Failed to load Chatty bot") }
             }
         }
@@ -149,7 +189,7 @@ class ChattyViewModel(
                         lastPollAt = res.messages.last().createdAt
                         val newMsgs = res.messages.map {
                             ChattyMessage(
-                                role = if (it.sender == "agent") ChattyRole.AGENT else ChattyRole.ASSISTANT,
+                                role = chattyMapPollSenderToRole(it.sender),
                                 text = it.content,
                                 createdAt = it.createdAt,
                             )
@@ -161,6 +201,8 @@ class ChattyViewModel(
                     } else {
                         _state.update { it.copy(aiPaused = res.aiPaused) }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {
                     // silent — polling failures shouldn't surface as user-facing errors
                 }
@@ -174,40 +216,97 @@ class ChattyViewModel(
         if (trimmed.isEmpty()) return
 
         val userMsg = ChattyMessage(role = ChattyRole.USER, text = trimmed)
-        val assistantMsgId = UUID.randomUUID().toString()
-        val placeholderMsg = ChattyMessage(id = assistantMsgId, role = ChattyRole.ASSISTANT, text = "")
-        
-        val newMsgs = _state.value.messages + userMsg + placeholderMsg
-        _state.update { it.copy(messages = newMsgs, sending = true, error = null) }
-        persistMessages(newMsgs)
+        val afterUserMsgs = _state.value.messages + userMsg
+        _state.update { it.copy(messages = afterUserMsgs, sending = true, error = null) }
+        persistMessages(afterUserMsgs)
 
         viewModelScope.launch {
+            var assistantMsgId: String? = null
+            var receivedAnyToken = false
             try {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    client.sendMessageStream(sid, trimmed, visitorTimezone) { token ->
-                        _state.update { st ->
-                            val msgs = st.messages.map { 
-                                if (it.id == assistantMsgId) it.copy(text = it.text + token) else it
+                val result = client.sendMessageStream(
+                    sessionId = sid,
+                    text = trimmed,
+                    visitorTimezone = visitorTimezone,
+                    onPaused = {
+                        _state.update { it.copy(aiPaused = true) }
+                    },
+                ) { token ->
+                    receivedAnyToken = true
+                    _state.update { st ->
+                        val currentId = assistantMsgId
+                        val msgs = if (currentId == null) {
+                            val newId = UUID.randomUUID().toString()
+                            assistantMsgId = newId
+                            st.messages + ChattyMessage(
+                                id = newId,
+                                role = ChattyRole.ASSISTANT,
+                                text = token,
+                            )
+                        } else {
+                            st.messages.map {
+                                if (it.id == currentId) it.copy(text = it.text + token) else it
                             }
-                            persistMessages(msgs)
-                            st.copy(messages = msgs)
                         }
+                        st.copy(messages = msgs)
                     }
                 }
-                val finishedMsg = _state.value.messages.find { it.id == assistantMsgId }
-                if (finishedMsg != null) {
+
+                // Handle streams that deliver the complete reply only in the `done` event.
+                if (assistantMsgId == null && result.reply.isNotEmpty()) {
+                    val replyMsg = ChattyMessage(role = ChattyRole.ASSISTANT, text = result.reply)
+                    assistantMsgId = replyMsg.id
+                    _state.update { st ->
+                        st.copy(
+                            messages = st.messages + replyMsg,
+                            aiPaused = st.aiPaused || result.aiPaused,
+                        )
+                    }
+                } else if (result.aiPaused) {
+                    _state.update { it.copy(aiPaused = true) }
+                }
+
+                val currentState = _state.value
+                // Persist once upon stream completion instead of on every SSE token.
+                persistMessages(currentState.messages)
+                val finishedId = assistantMsgId
+                val finishedMsg = finishedId?.let { id -> currentState.messages.find { it.id == id } }
+                if (finishedMsg != null && finishedMsg.text.isNotEmpty()) {
                     onMessage?.invoke(finishedMsg)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _state.update { st -> 
-                    val msgs = st.messages.filter { it.id != userMsg.id && it.id != assistantMsgId }
-                    persistMessages(msgs)
-                    st.copy(messages = msgs)
+                if (e is ChattyRateLimitException || e is ChattyDomainNotAllowedException) {
+                    _state.update { it.copy(error = e.message ?: "Failed to send message") }
+                } else if (!receivedAnyToken) {
+                    // Fall back to non-streaming /api/widget/chat inside this SAME coroutine so
+                    // `sending = false` in `finally` never races with an async fallback launch.
+                    sendTextFallback(sid, trimmed)
+                } else {
+                    persistMessages(_state.value.messages)
+                    _state.update { it.copy(error = e.message ?: "Stream interrupted") }
                 }
-                sendText(trimmed)
             } finally {
                 _state.update { it.copy(sending = false) }
             }
+        }
+    }
+
+    private suspend fun sendTextFallback(sid: String, trimmed: String) {
+        try {
+            val res = client.sendMessage(sid, trimmed, visitorTimezone)
+            _state.update { it.copy(aiPaused = res.aiPaused) }
+            if (!res.aiPaused && res.reply.isNotEmpty()) {
+                val reply = ChattyMessage(role = ChattyRole.ASSISTANT, text = res.reply)
+                val updatedMsgs = _state.value.messages + reply
+                _state.update { it.copy(messages = updatedMsgs) }
+                persistMessages(updatedMsgs)
+                onMessage?.invoke(reply)
+            }
+        } catch (fallbackErr: Exception) {
+            if (fallbackErr is CancellationException) throw fallbackErr
+            _state.update { it.copy(error = fallbackErr.message ?: "Failed to send message") }
         }
     }
 
@@ -221,33 +320,137 @@ class ChattyViewModel(
         persistMessages(newMsgs)
         viewModelScope.launch {
             try {
-                val res = client.sendMessage(sid, trimmed, visitorTimezone)
-                _state.update { it.copy(aiPaused = res.aiPaused) }
-                if (!res.aiPaused && res.reply.isNotEmpty()) {
-                    val reply = ChattyMessage(role = ChattyRole.ASSISTANT, text = res.reply)
-                    val updatedMsgs = _state.value.messages + reply
-                    _state.update { it.copy(messages = updatedMsgs) }
-                    persistMessages(updatedMsgs)
-                    onMessage?.invoke(reply)
-                }
-            } catch (e: Exception) {
-                _state.update { it.copy(error = e.message ?: "Failed to send message") }
+                sendTextFallback(sid, trimmed)
             } finally {
                 _state.update { it.copy(sending = false) }
             }
         }
     }
 
+    /**
+     * Upgrades the active visitor session with a customer-signed identity JWT via
+     * `POST /api/widget/identity`. Starts a fresh verified conversation without merging
+     * prior anonymous messages.
+     */
+    fun identify(
+        identityToken: String,
+        onResult: ((Result<ChattyVisitorIdentity>) -> Unit)? = null,
+    ) {
+        viewModelScope.launch {
+            val result = runCatching {
+                val identity = client.identify(identityToken)
+                sessionId = identity.sessionId
+                ChattySession.saveVisitorCredentials(getApplication(), botId, hostKey, identity, storage)
+                val welcome = _state.value.theme?.welcomeMessage?.let {
+                    listOf(ChattyMessage(id = "welcome", role = ChattyRole.ASSISTANT, text = it))
+                } ?: emptyList()
+                _state.update { it.copy(messages = welcome, aiPaused = false, error = null) }
+                persistMessages(welcome)
+                lastPollAt = Instant.now().toString()
+                identity
+            }
+            result.onFailure { err ->
+                if (err is CancellationException) throw err
+                _state.update { it.copy(error = err.message ?: "Failed to identify visitor") }
+            }
+            onResult?.invoke(result)
+        }
+    }
+
+    /**
+     * Revokes the current visitor credential on the server (`POST /api/widget/identity/logout`),
+     * clears locally stored credentials and history, and establishes a fresh anonymous session.
+     */
+    fun logout(onComplete: ((Result<Unit>) -> Unit)? = null) {
+        viewModelScope.launch {
+            val result = runCatching {
+                val app = getApplication<Application>()
+                try {
+                    client.logout()
+                } finally {
+                    ChattySession.clearVisitorCredentials(app, botId, hostKey, storage)
+                }
+                sessionId = try {
+                    val anon = client.ensureIdentity()
+                    if (anon.sessionId.isNotBlank() && anon.visitorToken.isNotBlank()) {
+                        ChattySession.saveVisitorCredentials(app, botId, hostKey, anon, storage)
+                        anon.sessionId
+                    } else {
+                        ChattySession.newSession(app, botId, hostKey)
+                    }
+                } catch (_: Exception) {
+                    ChattySession.newSession(app, botId, hostKey)
+                }
+                val welcome = _state.value.theme?.welcomeMessage?.let {
+                    listOf(ChattyMessage(id = "welcome", role = ChattyRole.ASSISTANT, text = it))
+                } ?: emptyList()
+                _state.update { it.copy(messages = welcome, aiPaused = false, error = null) }
+                persistMessages(welcome)
+                lastPollAt = Instant.now().toString()
+            }
+            result.onFailure { err ->
+                if (err is CancellationException) throw err
+                _state.update { it.copy(error = err.message ?: "Failed to log out") }
+            }
+            onComplete?.invoke(result)
+        }
+    }
+
+    /**
+     * Registers a native push token (e.g. FCM) against this bot and active session via
+     * `POST /api/widget/notifications/register`.
+     */
+    fun registerPushToken(
+        token: String,
+        platform: String = "android",
+        deviceId: String? = null,
+        onResult: ((Result<ChattyPushRegistrationResponse>) -> Unit)? = null,
+    ) {
+        viewModelScope.launch {
+            val result = runCatching {
+                val sid = sessionId ?: ensureCredentialedSession().also { sessionId = it }
+                client.registerPushToken(
+                    token = token,
+                    platform = platform,
+                    deviceId = deviceId,
+                    sessionId = sid,
+                )
+            }
+            result.onFailure { err ->
+                if (err is CancellationException) throw err
+            }
+            onResult?.invoke(result)
+        }
+    }
+
     /** Clears the local conversation and starts a fresh session — the native equivalent
      * of web's header "clear chat" button. */
     fun clearChat() {
-        sessionId = ChattySession.newSession(getApplication<Application>(), botId, hostKey)
         val welcome = _state.value.theme?.welcomeMessage?.let {
             listOf(ChattyMessage(id = "welcome", role = ChattyRole.ASSISTANT, text = it))
         } ?: emptyList()
         _state.update { it.copy(messages = welcome, aiPaused = false, error = null) }
         persistMessages(welcome)
         lastPollAt = Instant.now().toString()
+
+        val app = getApplication<Application>()
+        if (client.visitorToken != null && sessionId?.startsWith("ci-") == true) {
+            viewModelScope.launch {
+                try {
+                    val fresh = client.ensureIdentity(newConversation = true)
+                    if (fresh.sessionId.isNotBlank() && fresh.visitorToken.isNotBlank()) {
+                        sessionId = fresh.sessionId
+                        ChattySession.saveVisitorCredentials(app, botId, hostKey, fresh, storage)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    sessionId = ChattySession.newSession(app, botId, hostKey)
+                }
+            }
+        } else {
+            sessionId = ChattySession.newSession(app, botId, hostKey)
+        }
     }
 
     /** Uploads a recorded voice note for server-side transcription (mic button). Result is
@@ -258,6 +461,8 @@ class ChattyViewModel(
         viewModelScope.launch {
             val text = try {
                 client.transcribe(file, mimeType).takeIf { it.isNotBlank() }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 null
             }
@@ -287,6 +492,8 @@ class ChattyViewModel(
                     persistMessages(updatedMsgs)
                     onMessage?.invoke(reply)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message ?: "Failed to send image") }
             } finally {

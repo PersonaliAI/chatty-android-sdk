@@ -34,6 +34,8 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.Placeholder
@@ -215,12 +217,25 @@ private fun ChattyMarkdownTable(table: TableBlock, mathSpans: List<ChattyMathSpa
     }
 }
 
+/** Validates markdown link targets so only safe web/mail schemes (`https:`, `http:`, `mailto:`) can be opened. */
+internal fun chattyIsSafeMarkdownUrl(url: String?): Boolean {
+    val trimmed = url?.trim() ?: return false
+    if (trimmed.isEmpty()) return false
+    val scheme = try {
+        android.net.Uri.parse(trimmed).scheme?.lowercase()
+    } catch (_: Exception) {
+        null
+    } ?: return false
+    return scheme == "https" || scheme == "http" || scheme == "mailto"
+}
+
 @Composable
 private fun ChattyTableRow(row: TableRow, mathSpans: List<ChattyMathSpan>, color: Color, fontSize: TextUnit, bold: Boolean, borderColor: Color) {
+    val uriHandler = LocalUriHandler.current
     Row(Modifier.fillMaxWidth()) {
         row.childList().filterIsInstance<TableCell>().forEach { cell ->
             Box(Modifier.weight(1f).border(0.5.dp, borderColor).padding(6.dp)) {
-                val text = buildInlineAnnotatedString(cell, mathSpans, color, fontSize, bold)
+                val text = buildInlineAnnotatedString(cell, mathSpans, color, fontSize, bold, uriHandler)
                 ClickableTextWithLinks(text, Modifier.fillMaxWidth(), fontSize, color, mathSpans)
             }
         }
@@ -255,45 +270,71 @@ private fun ChattyCodeBlock(lang: String, code: String, fontSize: TextUnit) {
  * flowing as real text (unlike block math, which renders as its own element). */
 @Composable
 private fun ChattyInlineMarkdown(node: Node, mathSpans: List<ChattyMathSpan>, color: Color, fontSize: TextUnit, bold: Boolean = false) {
-    val annotated = buildInlineAnnotatedString(node, mathSpans, color, fontSize, bold)
+    val uriHandler = LocalUriHandler.current
+    val annotated = buildInlineAnnotatedString(node, mathSpans, color, fontSize, bold, uriHandler)
     ClickableTextWithLinks(annotated, Modifier.fillMaxWidth(), fontSize, color, mathSpans)
 }
 
-private fun buildInlineAnnotatedString(node: Node, mathSpans: List<ChattyMathSpan>, color: Color, fontSize: TextUnit, bold: Boolean): AnnotatedString =
+private fun buildInlineAnnotatedString(
+    node: Node,
+    mathSpans: List<ChattyMathSpan>,
+    color: Color,
+    fontSize: TextUnit,
+    bold: Boolean,
+    uriHandler: UriHandler,
+): AnnotatedString =
     buildAnnotatedString {
         if (bold) {
             withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = color)) {
-                appendInlineNodes(node.childList(), mathSpans, color)
+                appendInlineNodes(node.childList(), mathSpans, color, uriHandler)
             }
         } else {
-            appendInlineNodes(node.childList(), mathSpans, color)
+            appendInlineNodes(node.childList(), mathSpans, color, uriHandler)
         }
     }
 
-private fun androidx.compose.ui.text.AnnotatedString.Builder.appendInlineNodes(nodes: List<Node>, mathSpans: List<ChattyMathSpan>, color: Color) {
+private fun androidx.compose.ui.text.AnnotatedString.Builder.appendInlineNodes(
+    nodes: List<Node>,
+    mathSpans: List<ChattyMathSpan>,
+    color: Color,
+    uriHandler: UriHandler,
+) {
     nodes.forEach { n ->
         when (n) {
             is MdText -> appendTextWithMath(n.literal, mathSpans, color)
-            is Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic, color = color)) { appendInlineNodes(n.childList(), mathSpans, color) }
-            is StrongEmphasis -> withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = color)) { appendInlineNodes(n.childList(), mathSpans, color) }
-            is Strikethrough -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = color)) { appendInlineNodes(n.childList(), mathSpans, color) }
+            is Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic, color = color)) { appendInlineNodes(n.childList(), mathSpans, color, uriHandler) }
+            is StrongEmphasis -> withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = color)) { appendInlineNodes(n.childList(), mathSpans, color, uriHandler) }
+            is Strikethrough -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = color)) { appendInlineNodes(n.childList(), mathSpans, color, uriHandler) }
             is Code -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = color.copy(alpha = 0.1f), color = color)) { append(n.literal) }
             is Link -> {
-                // LinkAnnotation.Url with no listener opens via the ambient UriHandler
-                // automatically — no manual click-offset/tag lookup needed (that was
-                // ClickableText's older pattern; this SDK's Compose Foundation version
-                // dropped inlineContent support from ClickableText, so both links and
-                // math now go through material3 Text's own inlineContent/LinkAnnotation
-                // support instead — see ChattyAnnotatedText below).
-                withLink(LinkAnnotation.Url(n.destination ?: "")) {
-                    withStyle(SpanStyle(color = Color(0xFF2563EB), textDecoration = TextDecoration.Underline)) {
-                        appendInlineNodes(n.childList(), mathSpans, color)
+                val destination = n.destination?.trim()
+                if (chattyIsSafeMarkdownUrl(destination)) {
+                    withLink(
+                        LinkAnnotation.Url(
+                            url = destination!!,
+                            linkInteractionListener = { link ->
+                                val target = (link as? LinkAnnotation.Url)?.url
+                                if (chattyIsSafeMarkdownUrl(target)) {
+                                    try {
+                                        uriHandler.openUri(target!!)
+                                    } catch (_: Exception) {
+                                        // No handler app installed — fail silently
+                                    }
+                                }
+                            },
+                        ),
+                    ) {
+                        withStyle(SpanStyle(color = Color(0xFF2563EB), textDecoration = TextDecoration.Underline)) {
+                            appendInlineNodes(n.childList(), mathSpans, color, uriHandler)
+                        }
                     }
+                } else {
+                    appendInlineNodes(n.childList(), mathSpans, color, uriHandler)
                 }
             }
             is SoftLineBreak -> append(" ")
             is HardLineBreak -> append("\n")
-            else -> appendInlineNodes(n.childList(), mathSpans, color)
+            else -> appendInlineNodes(n.childList(), mathSpans, color, uriHandler)
         }
     }
 }

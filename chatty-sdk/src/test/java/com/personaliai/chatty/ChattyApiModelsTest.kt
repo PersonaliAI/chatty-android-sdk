@@ -11,15 +11,61 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
 /**
- * Unit tests for the plain-data JSON (de)serialization in ChattyApi.kt:
- * ChattyTheme, ChattyChatResponse, ChattyPollResponse, and the two
- * IOException subclasses used to signal specific HTTP failure modes.
+ * Unit tests for JSON (de)serialization and null safety in ChattyApi.kt.
  *
- * Runs under Robolectric because org.json.* classes are stubbed to throw
- * "not mocked" under the plain android.jar unit-test classpath.
+ * Runs under Robolectric because org.json.* classes are stubbed under the plain
+ * android.jar unit-test classpath.
  */
 @RunWith(RobolectricTestRunner::class)
 class ChattyApiModelsTest {
+
+    // ---- optNullableString / JSON null safety ------------------------
+
+    @Test
+    fun `optNullableString returns null for missing keys and explicit JSON null`() {
+        val json = JSONObject("""{"present":"ok","explicit_null":null}""")
+
+        assertEquals("ok", json.optNullableString("present"))
+        assertNull(json.optNullableString("explicit_null"))
+        assertNull(json.optNullableString("missing"))
+    }
+
+    @Test
+    fun `theme fromJson maps explicit JSON null fields to Kotlin null rather than literal null string`() {
+        val json = JSONObject(
+            """
+            {
+              "name": null,
+              "primary_color": null,
+              "widget_style": null,
+              "logo_url": null,
+              "welcome_message": null,
+              "send_button_style": null,
+              "teaser_message": null,
+              "avatar_icon": null,
+              "avatar_url": null,
+              "color_scheme": {
+                "header": {"bg": null, "text": "#111111", "icon": null}
+              }
+            }
+            """.trimIndent(),
+        )
+
+        val theme = ChattyTheme.fromJson(json)
+
+        assertNull(theme.name)
+        assertNull(theme.primaryColor)
+        assertNull(theme.widgetStyle)
+        assertNull(theme.logoUrl)
+        assertNull(theme.welcomeMessage)
+        assertNull(theme.sendButtonStyle)
+        assertNull(theme.teaserMessage)
+        assertNull(theme.avatarIcon)
+        assertNull(theme.avatarUrl)
+        assertNull(theme.colorScheme?.header?.bg)
+        assertEquals("#111111", theme.colorScheme?.header?.text)
+        assertNull(theme.colorScheme?.header?.icon)
+    }
 
     // ---- ChattyTheme -------------------------------------------------
 
@@ -93,13 +139,21 @@ class ChattyApiModelsTest {
     }
 
     @Test
-    fun `chatResponse fromJson defaults reply and sessionId to empty string`() {
-        val res = ChattyChatResponse.fromJson(JSONObject())
-        assertEquals("", res.reply)
-        assertEquals("", res.sessionId)
-        assertFalse(res.aiPaused)
-        assertNull(res.fileUrl)
-        assertNull(res.fileType)
+    fun `chatResponse fromJson handles missing and explicit JSON null fields`() {
+        val empty = ChattyChatResponse.fromJson(JSONObject())
+        assertEquals("", empty.reply)
+        assertEquals("", empty.sessionId)
+        assertFalse(empty.aiPaused)
+        assertNull(empty.fileUrl)
+        assertNull(empty.fileType)
+
+        val explicitNulls = ChattyChatResponse.fromJson(
+            JSONObject("""{"reply":null,"session_id":null,"file_url":null,"file_type":null}"""),
+        )
+        assertEquals("", explicitNulls.reply)
+        assertEquals("", explicitNulls.sessionId)
+        assertNull(explicitNulls.fileUrl)
+        assertNull(explicitNulls.fileType)
     }
 
     // ---- ChattyPollResponse --------------------------------------------
@@ -108,7 +162,7 @@ class ChattyApiModelsTest {
     fun `pollResponse fromJson parses messages in order`() {
         val messages = JSONArray().apply {
             put(JSONObject().put("content", "hello").put("created_at", "2026-01-01T00:00:00Z").put("sender", "bot"))
-            put(JSONObject().put("content", "human here").put("created_at", "2026-01-01T00:01:00Z").put("sender", "agent"))
+            put(JSONObject().put("content", "human here").put("created_at", "2026-01-01T00:01:00Z").put("sender", "human"))
         }
         val json = JSONObject().put("messages", messages).put("ai_paused", true)
 
@@ -117,7 +171,7 @@ class ChattyApiModelsTest {
         assertEquals(2, res.messages.size)
         assertEquals("hello", res.messages[0].content)
         assertEquals("bot", res.messages[0].sender)
-        assertEquals("agent", res.messages[1].sender)
+        assertEquals("human", res.messages[1].sender)
         assertTrue(res.aiPaused)
     }
 
@@ -126,6 +180,38 @@ class ChattyApiModelsTest {
         val res = ChattyPollResponse.fromJson(JSONObject())
         assertTrue(res.messages.isEmpty())
         assertFalse(res.aiPaused)
+    }
+
+    // ---- Identity / Voice / Push models --------------------------------
+
+    @Test
+    fun `visitorIdentity fromJson parses credential fields and handles null expires_at`() {
+        val id = ChattyVisitorIdentity.fromJson(
+            JSONObject("""{"session_id":"ci-abc","visitor_token":"tok-123","expires_at":null,"identity_verified":true}"""),
+        )
+        assertEquals("ci-abc", id.sessionId)
+        assertEquals("tok-123", id.visitorToken)
+        assertNull(id.expiresAt)
+        assertTrue(id.identityVerified)
+    }
+
+    @Test
+    fun `voiceConfig fromJson parses fields and defaults safely`() {
+        val cfg = ChattyVoiceConfig.fromJson(
+            JSONObject("""{"enabled":true,"mode":"realtime","welcome_message":null,"stt_language":"fr-FR","max_duration_minutes":10}"""),
+        )
+        assertTrue(cfg.enabled)
+        assertEquals("realtime", cfg.mode)
+        assertNull(cfg.welcomeMessage)
+        assertEquals("fr-FR", cfg.sttLanguage)
+        assertEquals(10, cfg.maxDurationMinutes)
+    }
+
+    @Test
+    fun `pushRegistrationResponse fromJson handles explicit null id`() {
+        val res = ChattyPushRegistrationResponse.fromJson(JSONObject("""{"registered":true,"id":null}"""))
+        assertTrue(res.registered)
+        assertNull(res.id)
     }
 
     // ---- Exceptions -----------------------------------------------------
@@ -140,5 +226,11 @@ class ChattyApiModelsTest {
     fun `domain not allowed exception mentions 403`() {
         val ex = ChattyDomainNotAllowedException()
         assertTrue(ex.message!!.contains("403"))
+    }
+
+    @Test
+    fun `stream exception carries error detail`() {
+        val ex = ChattyStreamException("model timeout")
+        assertTrue(ex.message!!.contains("model timeout"))
     }
 }

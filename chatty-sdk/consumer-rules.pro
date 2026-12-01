@@ -12,6 +12,13 @@
     public protected *;
 }
 
+# Keep WebView @JavascriptInterface bridge classes and methods intact so R8
+# never strips or obfuscates the JS -> Android message bridge in release builds.
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.personaliai.chatty.ChattyAndroidJsBridge { *; }
+
 # Preserve Kotlin metadata so reflection-based libraries a consumer app may
 # use (serialization, DI frameworks, etc.) can still introspect this SDK's
 # Kotlin classes correctly after minification.

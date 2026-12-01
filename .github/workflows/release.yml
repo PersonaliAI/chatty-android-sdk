@@ -27,6 +27,9 @@ jobs:
       - name: Grant execute permission to gradlew
         run: chmod +x gradlew
 
+      - name: Run unit tests
+        run: ./gradlew :chatty-sdk:testDebugUnitTest
+
       - name: Build release AAR
         run: ./gradlew :chatty-sdk:assembleRelease
 

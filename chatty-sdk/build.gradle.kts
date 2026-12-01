@@ -136,7 +136,7 @@ mavenPublishing {
         signAllPublications()
     }
 
-    coordinates("com.personaliai", "chatty-android-sdk", "1.2.2")
+    coordinates("com.personaliai", "chatty-android-sdk", "1.2.3")
 
     pom {
         name.set("Chatty Android SDK")

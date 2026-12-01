@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -105,32 +106,25 @@ fun ChattyChatScreen(
      * one header, not two stacked ones. [ChattyLauncher] already does this for you. */
     onClose: (() -> Unit)? = null,
     /** Gates the composer's mic button on RECORD_AUDIO (a dangerous permission) already being
-     * granted — the SDK never requests it itself. Your app owns asking for it (its own
-     * `rememberLauncherForActivityResult(RequestPermission())` elsewhere, however/whenever you
-     * choose); the button appears automatically once granted (re-checked on resume) and stays
-     * hidden otherwise, so there's no silently-failing button and no surprise system dialog
-     * triggered from inside the SDK. Set false to hide the button regardless of permission
-     * state. The manifest still declares RECORD_AUDIO (so it's available for your own request);
-     * to drop it from your app's own permission list entirely, add
-     * `<uses-permission android:name="android.permission.RECORD_AUDIO" tools:node="remove" />`
-     * to your app's AndroidManifest.xml. See the SDK README's Permissions section. */
+     * granted — the SDK never declares or requests it itself. Host apps that want voice notes
+     * opt in by declaring RECORD_AUDIO in their own AndroidManifest.xml and requesting it at
+     * runtime; the button appears automatically once granted (re-checked on resume) and stays
+     * hidden otherwise. Set false to hide the button regardless of permission state. */
     enableVoiceNotes: Boolean = true,
     /** Gates the header's notification-bell button on POST_NOTIFICATIONS (Android 13+) already
-     * being granted — the SDK never requests it itself; see [enableVoiceNotes] for the same
-     * request-ownership contract. Pre-13 devices grant this at install time, so the button
-     * always shows there. Set false to hide the button regardless of permission state. See the
-     * SDK README's Permissions section. */
+     * being granted — the SDK never declares or requests it itself. Pre-13 devices grant this at
+     * install time, so the button always shows there. Set false to hide the button regardless of
+     * permission state. See the SDK README's Permissions section. */
     enableNotificationBell: Boolean = true,
     /** Gates the attach menu's "Location" option on ACCESS_COARSE_LOCATION already being
-     * granted — the SDK never requests it itself; see [enableVoiceNotes] for the same
-     * request-ownership contract. Once granted, tapping it matches the web widget's behavior:
-     * drops a Google Maps link for the current fix into the composer text (not a special
-     * message type, and not sent automatically — the user still taps send). Set false to hide
-     * the option regardless of permission state. See the SDK README's Permissions section. */
+     * granted — the SDK never declares or requests it itself. Host apps opt in by declaring
+     * ACCESS_COARSE_LOCATION in their own AndroidManifest.xml and requesting it at runtime.
+     * Set false to hide the option regardless of permission state. */
     enableLocationSharing: Boolean = true,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val viewModel: ChattyViewModel = viewModel(
+        key = botId,
         factory = object : androidx.lifecycle.ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
@@ -180,6 +174,22 @@ fun ChattyChatScreen(
     var recordingSeconds by remember { mutableStateOf(0) }
     var mediaRecorder by remember { mutableStateOf<MediaRecorder?>(null) }
     var recordingFile by remember { mutableStateOf<File?>(null) }
+    val tempFiles = remember { mutableListOf<File>() }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            mediaRecorder?.let { recorder ->
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+            }
+            mediaRecorder = null
+            recordingFile?.let { runCatching { it.delete() } }
+            recordingFile = null
+            isRecording = false
+            tempFiles.forEach { runCatching { it.delete() } }
+            tempFiles.clear()
+        }
+    }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
@@ -188,6 +198,7 @@ fun ChattyChatScreen(
             context.contentResolver.openInputStream(uri)?.use { input ->
                 tempFile.outputStream().use { output -> input.copyTo(output) }
             }
+            tempFiles.add(tempFile)
             viewModel.sendImage(tempFile, mimeType, "")
         }
     }
@@ -202,6 +213,7 @@ fun ChattyChatScreen(
             context.contentResolver.openInputStream(uri)?.use { input ->
                 tempFile.outputStream().use { output -> input.copyTo(output) }
             }
+            tempFiles.add(tempFile)
             viewModel.sendImage(tempFile, mimeType, "")
         }
     }
@@ -209,6 +221,7 @@ fun ChattyChatScreen(
         if (bitmap != null) {
             val tempFile = File(context.cacheDir, "camera_${System.currentTimeMillis()}.jpg")
             tempFile.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            tempFiles.add(tempFile)
             viewModel.sendImage(tempFile, "image/jpeg", "")
         }
     }
@@ -228,7 +241,9 @@ fun ChattyChatScreen(
             recordingSeconds = 0
             isRecording = true
         } catch (_: Exception) {
-            // mic busy/unavailable — silently no-op rather than crash the composer
+            // mic busy/unavailable — release hardware handle and remove empty temp file
+            runCatching { recorder.release() }
+            runCatching { file.delete() }
         }
     }
 
@@ -244,12 +259,17 @@ fun ChattyChatScreen(
         } catch (_: Exception) {
             // too-short recording etc — just skip transcription
         } finally {
-            recorder.release()
+            runCatching { recorder.release() }
         }
         if (recordingSeconds >= 1) {
+            tempFiles.add(file)
             viewModel.transcribeVoiceNote(file, "audio/mp4") { text ->
+                runCatching { file.delete() }
+                tempFiles.remove(file)
                 if (!text.isNullOrBlank()) input = if (input.isBlank()) text else "$input $text"
             }
+        } else {
+            runCatching { file.delete() }
         }
     }
 
@@ -338,7 +358,7 @@ fun ChattyChatScreen(
         }
     }
 
-    LaunchedEffect(state.messages.size) {
+    LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.text?.length) {
         if (state.messages.isNotEmpty()) {
             scope.launch { listState.animateScrollToItem(state.messages.size - 1) }
         }
@@ -423,13 +443,13 @@ fun ChattyChatScreen(
             items(state.messages, key = { it.id }) { msg ->
                 Bubble(msg, t, state.theme?.avatarIcon, state.theme?.avatarUrl, state.theme?.showSenderTag == true)
             }
-            if (state.sending) {
+            if (state.sending && state.messages.lastOrNull()?.role != ChattyRole.ASSISTANT) {
                 item { TypingBubble(t, state.theme?.avatarIcon, state.theme?.avatarUrl) }
             }
         }
 
         if (state.theme?.conversationStarters?.isNotEmpty() == true && state.messages.size <= 1) {
-            FlowStarters(state.theme!!.conversationStarters, t.userBubbleBg) { viewModel.sendText(it) }
+            FlowStarters(state.theme!!.conversationStarters, t.userBubbleBg) { viewModel.sendTextStream(it) }
         }
 
         if (state.aiPaused) Banner("A human agent has taken over this conversation.", Color(0xFFFEF3C7))
@@ -453,20 +473,29 @@ fun ChattyChatScreen(
             }
             AnimatedVisibility(visible = showAttachMenu, enter = fadeIn() + scaleIn(initialScale = 0.85f) + expandVertically(), exit = fadeOut() + scaleOut(targetScale = 0.85f) + shrinkVertically()) {
                 Box(Modifier.padding(bottom = 8.dp)) {
-                AttachMenu(
-                    onCamera = { showAttachMenu = false; cameraLauncher.launch(null) },
-                    onPhotoLibrary = { showAttachMenu = false; imagePicker.launch("image/*") },
-                    onDocuments = {
-                        showAttachMenu = false
-                        documentPicker.launch(arrayOf(
-                            "application/pdf", "application/msword",
-                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "text/plain",
-                        ))
-                    },
-                    // Only offered once ACCESS_COARSE_LOCATION is already granted — see
-                    // enableLocationSharing's doc comment; the SDK never requests it itself.
-                    onLocation = if (enableLocationSharing && locationPermissionGranted) { { onLocationPress() } } else null,
-                )
+                    AttachMenu(
+                        onCamera = { showAttachMenu = false; cameraLauncher.launch(null) },
+                        onPhotoLibrary = { showAttachMenu = false; imagePicker.launch("image/*") },
+                        onDocuments = {
+                            showAttachMenu = false
+                            documentPicker.launch(arrayOf(
+                                "application/pdf", "application/msword",
+                                "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "text/plain",
+                            ))
+                        },
+                        // Only offered once ACCESS_COARSE_LOCATION is already granted — see
+                        // enableLocationSharing's doc comment; the SDK never requests it itself.
+                        onLocation = if (enableLocationSharing && locationPermissionGranted) { { onLocationPress() } } else null,
+                    )
+                }
+            }
+
+            fun submitCurrentInput() {
+                if (input.isNotBlank() && !state.sending) {
+                    viewModel.sendTextStream(input)
+                    input = ""
+                    showEmojiPicker = false
+                    showAttachMenu = false
                 }
             }
 
@@ -487,6 +516,7 @@ fun ChattyChatScreen(
                         disabledIndicatorColor = Color.Transparent,
                     ),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { submitCurrentInput() }),
                     maxLines = 4,
                 )
             }
@@ -523,15 +553,8 @@ fun ChattyChatScreen(
                     style = state.theme?.sendButtonStyle,
                     accent = sendBtnBg,
                     textColor = sendBtnText,
-                    enabled = input.isNotBlank(),
-                    onClick = {
-                        if (input.isNotBlank()) {
-                            viewModel.sendText(input)
-                            input = ""
-                            showEmojiPicker = false
-                            showAttachMenu = false
-                        }
-                    },
+                    enabled = input.isNotBlank() && !state.sending,
+                    onClick = { submitCurrentInput() },
                 )
             }
         }
