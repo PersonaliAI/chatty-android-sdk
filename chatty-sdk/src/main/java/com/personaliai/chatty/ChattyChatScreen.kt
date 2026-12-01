@@ -325,7 +325,17 @@ fun ChattyChatScreen(
         val link = "https://www.google.com/maps?q=${location.latitude},${location.longitude}"
         input = if (input.isBlank()) "📍 My location: $link" else "$input 📍 $link"
     }
+    @android.annotation.SuppressLint("MissingPermission")
     fun fetchAndShareLocation() {
+        val hasFine = androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val hasCoarse = androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.ACCESS_COARSE_LOCATION,
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return
         val locationManager = context.getSystemService(android.content.Context.LOCATION_SERVICE) as? android.location.LocationManager
         val provider = when {
             locationManager?.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER) == true -> android.location.LocationManager.GPS_PROVIDER
